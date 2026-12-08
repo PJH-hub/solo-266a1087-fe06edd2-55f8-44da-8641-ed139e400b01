@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""展馆讲解动画 APNG 换帧工具 —— Flask 网页服务。
+"""展馆讲解动画 APNG 换帧 / 封面制作工具 —— Flask 网页服务。
 
 路由：
-  GET  /                      上传页面
-  POST /process               表单提交（成功渲染结果页，失败渲染错误页）
-  POST /api/replace           JSON API（multipart 字段同表单）
+  GET  /                      换帧上传页面
+  GET  /cover                 封面制作上传页面
+  POST /process               换帧表单提交（成功渲染结果页，失败渲染错误页）
+  POST /cover/process         封面表单提交
+  POST /api/replace           换帧 JSON API（multipart 字段同表单）
+  POST /api/cover             封面 JSON API
+  POST /replace               换帧一次性接口（成功直接返回 APNG）
+  POST /cover/fetch           封面一次性接口
   GET  /download/<job_id>     下载成片 APNG
   GET  /api/jobs/<job_id>/meta 成片元数据
   GET  /samples/<name>        仓库附带样例文件
@@ -21,6 +26,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -32,8 +38,12 @@ from flask import (
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from apng_codec import (
+    COVER_MODE_DEFAULT_IMAGE,
+    COVER_MODE_FIRST_FRAME,
+    COVER_MODES,
     ValidationError,
     load_apng,
+    make_cover,
     replace_frame,
     resolve_frame_index,
 )
@@ -79,6 +89,9 @@ SAMPLE_NOTES: Dict[str, str] = {
     "frame_out_of_bounds.apng": "帧越界样例：第 2 帧区域 60×60 超出 64×48 画布，应报 fcTL 字节偏移。",
     "replacement_120x80.png": "120×80 替换图，用于测试画布尺寸不一致报错。",
     "palette_160x120.png": "索引色 PNG，用于测试“仅限 8 位非隔行 RGBA”格式校验。",
+    "cover_default_first_frame.apng": "封面样例（布局一）：默认图即首帧——首帧铺满画布，后两帧为局部覆盖；静态 PNG 解码得到首帧整幅画面。",
+    "cover_independent_cover.apng": "封面样例（布局二）：独立封面——默认图是与动画无关的独立静态图，首个动画帧只覆盖左上角局部，其余区域保持透明。",
+    "cover_bad_sequence.apng": "帧序损坏样例：在独立封面样例基础上翻转一个 fdAT 序列号，上传应报 bad_sequence 与字节偏移。",
 }
 
 
@@ -186,6 +199,82 @@ def process_uploads() -> Dict[str, Any]:
     return {"meta": meta, "result": result}
 
 
+def _parse_cover_mode(raw: Optional[str]) -> str:
+    mode = (raw or COVER_MODE_DEFAULT_IMAGE).strip().lower()
+    if mode not in COVER_MODES:
+        raise ValidationError(
+            f"默认图布局只能是 {COVER_MODE_DEFAULT_IMAGE!r} 或 "
+            f"{COVER_MODE_FIRST_FRAME!r}，收到 {mode!r}。",
+            file=None, offset=None, code="bad_cover_mode",
+        )
+    return mode
+
+
+def process_cover_upload() -> Dict[str, Any]:
+    """读取并校验上传 APNG，选帧制作静态/动画两用成片并落盘。"""
+    apng_file = request.files.get("apng")
+    if apng_file is None or not apng_file.filename:
+        raise ValidationError("请选择要制作封面的 APNG 动画文件。",
+                              code="missing_apng")
+
+    frame_value, base = _parse_frame_field(request.form.get("frame"))
+    cover_mode = _parse_cover_mode(request.form.get("cover_mode"))
+    apng_label = _label("APNG 动画文件", apng_file.filename)
+
+    apng_bytes = apng_file.read()
+    if not apng_bytes:
+        raise ValidationError("APNG 文件为空。", file=apng_label, offset=0,
+                              code="empty_file")
+
+    log.info("收到封面请求 apng=%s (%d B) frame=%d base=%s mode=%s",
+             apng_file.filename, len(apng_bytes), frame_value, base,
+             cover_mode)
+
+    # 先解析以确定帧数与门槛（8 位非隔行 RGBA / SOURCE / NONE 均在其中校验），
+    # 再把用户帧号换算为 0 基索引。
+    started = time.perf_counter()
+    anim = load_apng(apng_bytes, apng_label)
+    index = resolve_frame_index(frame_value, len(anim.frames), base,
+                               file_label=apng_label)
+    result = make_cover(
+        apng_bytes, index, cover_mode,
+        apng_label=apng_label, make_previews=True,
+    )
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
+
+    job_id = uuid.uuid4().hex
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    output_name = f"apng_cover_frame{index}_{cover_mode}.apng"
+    (job_dir / "output.apng").write_bytes(result.output)
+
+    meta = {
+        "job_id": job_id,
+        "kind": "cover",
+        "output_name": output_name,
+        "output_bytes": result.output_bytes,
+        "elapsed_ms": elapsed_ms,
+        "width": result.width,
+        "height": result.height,
+        "frame_count": result.frame_count,
+        "num_plays": result.num_plays,
+        "cover_index": result.cover_index,
+        "cover_mode": result.cover_mode,
+        "source_default_mode": result.source_default_mode,
+        "frame_input": frame_value,
+        "frame_base": base,
+        "delays": [{"delay_num": n, "delay_den": d} for n, d in result.delays],
+        "source_apng": os.path.basename(apng_file.filename or ""),
+        "download_url": url_for("download_job", job_id=job_id),
+    }
+    (job_dir / "meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    log.info("封面任务 %s 完成：成片 %d 字节，封面帧 %d/%d，模式 %s，耗时 %.1f ms",
+             job_id, result.output_bytes, index, result.frame_count,
+             cover_mode, elapsed_ms)
+    return {"meta": meta, "result": result}
+
+
 def error_payload(exc: ValidationError) -> Dict[str, Any]:
     return {
         "ok": False,
@@ -232,6 +321,19 @@ def index():
         frame_base="zero",
         errors=[],
         result=None,
+    )
+
+
+@app.get("/cover")
+def cover_index():
+    return render_template(
+        "cover_index.html",
+        samples=_sample_list(),
+        max_upload_mb=MAX_UPLOAD_MB,
+        frame_value="0",
+        frame_base="zero",
+        cover_mode=COVER_MODE_DEFAULT_IMAGE,
+        errors=[],
     )
 
 
@@ -291,6 +393,62 @@ def replace_direct():
     )
 
 
+@app.post("/cover/process")
+def cover_process_form():
+    try:
+        job = process_cover_upload()
+    except ValidationError as exc:
+        log.warning("封面制作失败：%s", exc)
+        return render_template(
+            "cover_index.html",
+            samples=_sample_list(),
+            max_upload_mb=MAX_UPLOAD_MB,
+            frame_value=(request.form.get("frame") or ""),
+            frame_base=(request.form.get("base") or "zero"),
+            cover_mode=(request.form.get("cover_mode")
+                        or COVER_MODE_DEFAULT_IMAGE),
+            errors=[error_payload(exc)["error"]],
+        ), 422
+
+    meta = job["meta"]
+    result = job["result"]
+    return render_template(
+        "cover_result.html",
+        meta=meta,
+        result=result,
+        download_url=meta["download_url"],
+        back_url=url_for("cover_index"),
+    )
+
+
+@app.post("/api/cover")
+def api_cover():
+    try:
+        job = process_cover_upload()
+    except ValidationError as exc:
+        log.warning("API 封面制作失败：%s", exc)
+        return jsonify(error_payload(exc)), 422
+    meta = job["meta"]
+    return jsonify({"ok": True, **meta})
+
+
+@app.post("/cover/fetch")
+def cover_direct():
+    """封面一次性接口：成功直接返回两用 APNG，失败返回 422 JSON。"""
+    try:
+        job = process_cover_upload()
+    except ValidationError as exc:
+        log.warning("直接封面接口失败：%s", exc)
+        return jsonify(error_payload(exc)), 422
+    meta = job["meta"]
+    return send_file(
+        io.BytesIO(job["result"].output),
+        mimetype="image/apng",
+        as_attachment=True,
+        download_name=meta["output_name"],
+    )
+
+
 @app.get("/download/<job_id>")
 def download_job(job_id: str):
     if not JOB_ID_RE.match(job_id or ""):
@@ -300,7 +458,7 @@ def download_job(job_id: str):
     if not out.is_file():
         abort(404)
     meta_path = job_dir / "meta.json"
-    download_name = f"apng_replaced_frame.apng"
+    download_name = "apng_replaced_frame.apng"
     if meta_path.is_file():
         try:
             download_name = json.loads(meta_path.read_text(encoding="utf-8")).get(
@@ -340,6 +498,15 @@ def too_large(_exc: RequestEntityTooLarge):
             "code": "too_large", "file": "上传", "offset": None,
             "message": msg, "location": "上传大小"}}), 413
     # 此处不要再访问 request.form/files，否则可能再次触发 413
+    if request.path.startswith("/cover"):
+        return render_template(
+            "cover_index.html", samples=_sample_list(),
+            max_upload_mb=MAX_UPLOAD_MB,
+            frame_value="", frame_base="zero",
+            cover_mode=COVER_MODE_DEFAULT_IMAGE,
+            errors=[{"code": "too_large", "file": "上传", "offset": None,
+                     "message": msg, "location": "上传大小"}],
+        ), 413
     return render_template(
         "index.html", samples=_sample_list(), max_upload_mb=MAX_UPLOAD_MB,
         frame_value="", frame_base="zero",

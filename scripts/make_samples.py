@@ -13,6 +13,15 @@
   replacement_120x80.png        不同画布尺寸的替换图（用于尺寸不一致报错）。
   palette_160x120.png           索引色 PNG（用于格式限制报错）。
 
+封面制作样例（160x120，8 位非隔行 RGBA，全部帧 SOURCE/NONE）：
+  cover_default_first_frame.apng 布局一：默认图即首帧（首帧铺满画布，
+                                 后两帧为局部覆盖）。
+  cover_independent_cover.apng   布局二：独立封面（默认图与动画无关）；
+                                 首个动画帧只覆盖左上角 48x40 局部，
+                                 该帧其余区域保持透明。
+  cover_bad_sequence.apng        在布局二样例上翻转一个 fdAT 序列号，
+                                 上传封面入口应报 bad_sequence 与字节偏移。
+
 用法：python3 scripts/make_samples.py
 """
 from __future__ import annotations
@@ -27,6 +36,7 @@ from apng_codec import (  # noqa: E402
     PNG_SIGNATURE,
     FrameSpec,
     encode_apng,
+    encode_apng_with_default,
     encode_png,
     make_chunk,
     zlib,
@@ -213,6 +223,77 @@ def make_palette_png(path: Path) -> None:
     path.write_bytes(png)
 
 
+# --------------------------- 封面样例场景 ---------------------------
+
+def draw_standalone_cover() -> bytes:
+    """独立封面：与动画内容不同的“欢迎封面”整幅画面。"""
+    buf = new_canvas(W, H)
+    vgradient(buf, W, H, 0, H, (24, 42, 74, 255), (58, 96, 138, 255))
+    # 标题灯箱
+    rect(buf, W, H, 24, 18, 136, 44, (245, 232, 196, 255))
+    rect(buf, W, H, 24, 18, 136, 21, (217, 164, 65, 255))
+    rect(buf, W, H, 24, 41, 136, 44, (150, 110, 44, 255))
+    for i in range(7):  # 灯箱上的装饰字块
+        rect(buf, W, H, 32 + i * 14, 27, 40 + i * 14, 35, (60, 52, 84, 255))
+    # 地面展台
+    vgradient(buf, W, H, 86, H, (92, 78, 66, 255), (48, 40, 36, 255))
+    circle(buf, W, H, 80, 74, 12, (214, 184, 120, 255))
+    circle(buf, W, H, 80, 74, 6, (250, 236, 190, 255))
+    return bytes(buf)
+
+
+def draw_local_first_patch() -> bytes:
+    """独立封面样例的首个动画帧：仅左上角 48x40 的局部不透明补丁。
+
+    该帧写入时补丁之外的像素全透明（alpha=0），用于演示
+    “已有独立封面且首个动画帧只覆盖局部时，首帧其余区域仍是透明的”。
+    """
+    pw, ph = 48, 40
+    buf = new_canvas(pw, ph)  # 默认全透明
+    rect(buf, pw, ph, 0, 0, pw, ph, (74, 118, 164, 255))
+    rect(buf, pw, ph, 0, 0, pw, 3, (217, 164, 65, 255))
+    rect(buf, pw, ph, 0, ph - 3, pw, ph, (40, 64, 102, 255))
+    circle(buf, pw, ph, 14, 18, 8, (246, 224, 150, 255))
+    rect(buf, pw, ph, 28, 12, 44, 26, (236, 244, 250, 255))
+    return bytes(buf)
+
+
+def draw_cover_second_patch() -> bytes:
+    """独立封面样例的第二个动画帧：右侧 54x36 的讲解信息板。"""
+    pw, ph = 54, 36
+    buf = new_canvas(pw, ph)  # 同样是局部帧，补丁外透明
+    rect(buf, pw, ph, 0, 0, pw, ph, (255, 248, 230, 255))
+    rect(buf, pw, ph, 0, 0, pw, 3, (31, 111, 107, 255))
+    rect(buf, pw, ph, 0, ph - 3, pw, ph, (31, 111, 107, 255))
+    for i in range(4):
+        rect(buf, pw, ph, 6, 9 + i * 6, pw - 6, 12 + i * 6,
+             (96, 108, 124, 255))
+    circle(buf, pw, ph, pw - 9, ph - 9, 4, (214, 64, 64, 255))
+    return bytes(buf)
+
+
+def flip_fdat_sequence(data: bytes) -> bytes:
+    """把第一个 fdAT 块的序列号加 1，制造序列号不连续（帧序错误）。
+
+    重算该块 CRC，使其能通过逐块 CRC 校验、在序列号检查阶段才被拒绝。
+    """
+    pos = 8
+    out = bytearray(data)
+    while pos < len(data):
+        length = struct.unpack_from(">I", out, pos)[0]
+        ctype = bytes(out[pos + 4:pos + 8])
+        if ctype == b"fdAT":
+            seq_pos = pos + 8  # fdAT 数据前 4 字节即序列号
+            seq = struct.unpack_from(">I", out, seq_pos)[0]
+            struct.pack_into(">I", out, seq_pos, (seq + 1) & 0xFFFFFFFF)
+            chunk_data = bytes(out[pos + 8:pos + 8 + length])
+            new_crc = zlib.crc32(ctype + chunk_data) & 0xFFFFFFFF
+            struct.pack_into(">I", out, pos + 8 + length, new_crc)
+            return bytes(out)
+        pos += 12 + length
+    raise RuntimeError("样例中没有找到 fdAT 块")
+
+
 def main() -> int:
     SAMPLES.mkdir(parents=True, exist_ok=True)
 
@@ -263,6 +344,33 @@ def main() -> int:
 
     # 索引色 PNG（违反 RGBA 限制）
     make_palette_png(SAMPLES / "palette_160x120.png")
+
+    # ---- 封面样例布局一：默认图即首帧（首帧铺满，后续局部覆盖）----
+    layout_a = encode_apng(W, H, [
+        FrameSpec(rgba=hall_a, width=W, height=H, x=0, y=0,
+                  delay_num=100, delay_den=100),
+        FrameSpec(rgba=wrong_patch, width=46, height=42, x=58, y=16,
+                  delay_num=80, delay_den=100),
+        FrameSpec(rgba=card, width=40, height=34, x=112, y=10,
+                  delay_num=120, delay_den=100),
+    ], num_plays=0)
+    (SAMPLES / "cover_default_first_frame.apng").write_bytes(layout_a)
+
+    # ---- 封面样例布局二：独立封面，首个动画帧为局部、其余透明 ----
+    standalone_cover = draw_standalone_cover()
+    local_patch = draw_local_first_patch()
+    second_patch = draw_cover_second_patch()
+    layout_b = encode_apng_with_default(W, H, [
+        FrameSpec(rgba=local_patch, width=48, height=40, x=8, y=8,
+                  delay_num=90, delay_den=100),            # 0.90s 局部首帧
+        FrameSpec(rgba=second_patch, width=54, height=36, x=98, y=64,
+                  delay_num=110, delay_den=100),           # 1.10s 信息板
+    ], default_rgba=standalone_cover, num_plays=2)
+    (SAMPLES / "cover_independent_cover.apng").write_bytes(layout_b)
+
+    # ---- 帧序损坏：翻转布局二样例第一个 fdAT 的序列号 ----
+    bad_seq = flip_fdat_sequence(layout_b)
+    (SAMPLES / "cover_bad_sequence.apng").write_bytes(bad_seq)
 
     for p in sorted(SAMPLES.iterdir()):
         if p.is_file():

@@ -63,6 +63,25 @@ header.site p { margin: 6px 0 0; color: #ecd9b8; font-size: 14.5px; }
   color: #f7ecd6;
 }
 
+.tool-switch { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 10px; }
+.switch-pill {
+  font-size: 13.5px;
+  font-weight: 700;
+  padding: 8px 16px;
+  border-radius: 999px;
+  text-decoration: none;
+  background: rgba(255, 255, 255, 0.10);
+  border: 1px solid rgba(255, 255, 255, 0.30);
+  color: #f3e4c8;
+  transition: background .15s, color .15s;
+}
+.switch-pill:hover { background: rgba(255, 255, 255, 0.20); color: #fff; }
+.switch-pill.active {
+  background: var(--gold);
+  border-color: var(--gold);
+  color: #3a2c1c;
+}
+
 .layout {
   display: grid;
   grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);

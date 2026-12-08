@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""APNG/PNG 严格校验、解码、帧合成与换帧重编码。
+"""APNG/PNG 严格校验、解码、帧合成、换帧与封面重编码。
 
 仅使用 Python 标准库。
 
 处理模型（与任务约定一致）：
-  * 输入 APNG 的首帧是铺满画布的默认图，后续 fcTL 帧可局部覆盖；
-  * 所有帧 blend_op=SOURCE（帧 RGBA 整体覆盖矩形区域）、dispose_op=NONE；
+  * 输入 APNG 的首帧可以是铺满画布的默认图，也可以是带独立默认图
+    （fcTL 之外的 IDAT 静态封面）+ 局部动画帧；后续 fcTL 帧可局部覆盖；
+  * 封面制作入口要求所有帧 blend_op=SOURCE（帧 RGBA 整体覆盖矩形区域）、
+    dispose_op=NONE；换帧入口兼容 OVER 与其他 dispose 以便处理历史素材；
   * 因此“第 j 帧合成后的整幅 RGBA”就是把各帧矩形依次原样拷贝到画布上。
 
 换帧做法：
@@ -16,6 +18,15 @@
      8 位、非隔行、RGBA）；
   3. 把全部帧以“全画布 + SOURCE + NONE”重新编码为 APNG，帧数、每帧
      delay_num/delay_den、acTL num_plays 全部原样保留。
+
+封面制作做法（make_cover）：
+  1. 同样逐 chunk 严格校验到末尾，并额外要求所有帧 SOURCE/NONE；
+  2. 取所选帧合成后的整幅 RGBA 作为静态封面；
+  3. default_image 布局：把封面写入第一个 fcTL 之前的独立默认图 IDAT，
+     动画帧全部走 fdAT，静态 PNG 解码器只看到封面、动画播放器看到原动画；
+     first_frame 布局：封面即首帧 IDAT（仅允许选第 0 帧）；
+  4. 动画部分把全部合成状态以全画布 SOURCE/NONE 无损重编码，画面、帧序、
+     时长、num_plays 与源片完全一致。
 
 这样目标帧成片像素与替换图逐字节一致；其余帧的合成 RGBA 与原动画完全相同
 （PNG 为无损编码，重编码不改变像素）。
@@ -368,6 +379,7 @@ class Frame:
     fc_offset: int
     data_offsets: List[int] = field(default_factory=list)
     compressed: bytearray = field(default_factory=bytearray)
+    uses_fdat: bool = False
 
     @property
     def delay_seconds(self) -> float:
@@ -384,6 +396,17 @@ class Animation:
     frames: List[Frame]
     states: List[bytes]          # 每帧显示后整幅画布 RGBA
     chunks: List[Chunk]
+    # 独立默认图（fcTL 之外的 IDAT 图像）：
+    #   has_default_image=True 时默认图与动画帧 0 是两份独立图像；
+    #   False 时首帧的 IDAT 同时充当默认图（默认图即首帧）。
+    has_default_image: bool = False
+    default_rgba: Optional[bytes] = None
+    default_offsets: List[int] = field(default_factory=list)
+
+    @property
+    def default_image_mode(self) -> str:
+        """default_image = 独立封面；first_frame = 默认图即首帧。"""
+        return "default_image" if self.has_default_image else "first_frame"
 
 
 def _parse_fctl(chunk: Chunk, index: int, label: str) -> Frame:
@@ -401,36 +424,46 @@ def _parse_fctl(chunk: Chunk, index: int, label: str) -> Frame:
                  dispose=dispose, blend=blend, fc_offset=chunk.offset)
 
 
+def _decompress_unfilter(compressed: bytes, width: int, height: int,
+                         label: str, error_offset: int,
+                         error_code: str, what: str) -> bytes:
+    """zlib 解压 + 反滤波，统一处理截断/损坏的图像数据流。"""
+    try:
+        raw = zlib.decompress(bytes(compressed))
+    except zlib.error as exc:
+        raise ValidationError(
+            f"{what}图像数据 zlib 解压失败：{exc}；"
+            f"压缩流可能截断或损坏（首个数据块偏移 {error_offset}）",
+            file=label, offset=error_offset, code="bad_zlib",
+        ) from exc
+    stride = width * 4
+    expected = height * (1 + stride)
+    if len(raw) != expected:
+        raise ValidationError(
+            f"{what}解压后为 {len(raw)} 字节，"
+            f"与 {width}x{height} RGBA 期望的 {expected} 字节不符",
+            file=label, offset=error_offset, code="bad_frame_length",
+        )
+    try:
+        return unfilter_scanlines(raw, width, height, 4)
+    except ValueError as exc:
+        raise ValidationError(
+            f"{what}反滤波失败：{exc}",
+            file=label, offset=error_offset, code="bad_filter",
+        ) from exc
+
+
 def _decode_frame_pixels(frame: Frame, label: str) -> bytes:
     if not frame.compressed:
         raise ValidationError(
             f"第 {frame.index} 帧没有任何 IDAT/fdAT 图像数据",
             file=label, offset=frame.fc_offset, code="missing_frame_data",
         )
-    try:
-        raw = zlib.decompress(bytes(frame.compressed))
-    except zlib.error as exc:
-        off = frame.data_offsets[0] if frame.data_offsets else frame.fc_offset
-        raise ValidationError(
-            f"第 {frame.index} 帧图像数据 zlib 解压失败：{exc}；"
-            f"压缩流可能截断或损坏（首个数据块偏移 {off}）",
-            file=label, offset=off, code="bad_zlib",
-        ) from exc
-    stride = frame.width * 4
-    expected = frame.height * (1 + stride)
-    if len(raw) != expected:
-        raise ValidationError(
-            f"第 {frame.index} 帧解压后为 {len(raw)} 字节，"
-            f"与 {frame.width}x{frame.height} RGBA 期望的 {expected} 字节不符",
-            file=label, offset=frame.fc_offset, code="bad_frame_length",
-        )
-    try:
-        return unfilter_scanlines(raw, frame.width, frame.height, 4)
-    except ValueError as exc:
-        raise ValidationError(
-            f"第 {frame.index} 帧反滤波失败：{exc}",
-            file=label, offset=frame.fc_offset, code="bad_filter",
-        ) from exc
+    off = frame.data_offsets[0] if frame.data_offsets else frame.fc_offset
+    return _decompress_unfilter(
+        frame.compressed, frame.width, frame.height, label,
+        off, "bad_zlib", f"第 {frame.index} 帧",
+    )
 
 
 def _copy_rect(canvas: bytearray, canvas_w: int, frame: Frame) -> bytes:
@@ -562,6 +595,11 @@ def load_apng(data: bytes, label: str = "APNG") -> Animation:
     seen_sequences: Dict[int, int] = {}
     expected_seq = 0
     current: Optional[Frame] = None
+    # 独立默认图缓冲：fcTL 之外出现的 IDAT
+    default_compressed = bytearray()
+    default_offsets: List[int] = []
+    default_idat_after_fctl = False
+    fdat_seen = False
 
     for ch in chunks[1:]:
         t = ch.ctype
@@ -577,7 +615,7 @@ def load_apng(data: bytes, label: str = "APNG") -> Animation:
             if frame.seq != expected_seq:
                 raise ValidationError(
                     f"fcTL 序列号应为 {expected_seq}，实际 {frame.seq}；"
-                    f"APNG 序列号不连续",
+                    f"APNG 序列号不连续（帧序错误）",
                     file=label, offset=ch.offset, code="bad_sequence",
                 )
             seen_sequences[frame.seq] = ch.offset
@@ -617,23 +655,25 @@ def load_apng(data: bytes, label: str = "APNG") -> Animation:
 
         elif t == b"IDAT":
             if current is None:
-                # 没有 fcTL 的普通 PNG：按铺满画布的单帧处理
-                current = Frame(
-                    index=0, seq=0, width=width, height=height, x=0, y=0,
-                    delay_num=1, delay_den=100, dispose=DISPOSE_NONE,
-                    blend=BLEND_SOURCE, fc_offset=ch.offset,
-                )
-                frames.append(current)
-                expected_seq = 1
-            current.compressed.extend(ch.data)
-            current.data_offsets.append(ch.offset)
+                # fcTL 之外的 IDAT：
+                #   * 已出现过 fcTL => 独立默认图只能位于第一个 fcTL 之前；
+                #   * 尚未出现 fcTL => 独立默认图（独立封面），或无 fcTL 的普通 PNG。
+                if frames:
+                    default_idat_after_fctl = True
+                default_compressed.extend(ch.data)
+                default_offsets.append(ch.offset)
+            else:
+                current.compressed.extend(ch.data)
+                current.data_offsets.append(ch.offset)
 
         elif t == b"fdAT":
+            fdat_seen = True
             if current is None:
                 raise ValidationError(
                     "fdAT 块之前没有对应的 fcTL 块",
                     file=label, offset=ch.offset, code="bad_structure",
                 )
+            current.uses_fdat = True
             if len(ch.data) < 4:
                 raise ValidationError(
                     "fdAT 数据至少包含 4 字节序列号",
@@ -643,13 +683,13 @@ def load_apng(data: bytes, label: str = "APNG") -> Animation:
             if seq in seen_sequences:
                 raise ValidationError(
                     f"fdAT 序列号 {seq} 与偏移 "
-                    f"{seen_sequences[seq]} 的块重复",
+                    f"{seen_sequences[seq]} 的块重复（帧序错误）",
                     file=label, offset=ch.offset, code="bad_sequence",
                 )
             if seq != expected_seq:
                 raise ValidationError(
                     f"fdAT 序列号应为 {expected_seq}，实际 {seq}；"
-                    f"APNG 序列号不连续",
+                    f"APNG 序列号不连续（帧序错误）",
                     file=label, offset=ch.offset, code="bad_sequence",
                 )
             seen_sequences[seq] = ch.offset
@@ -659,11 +699,42 @@ def load_apng(data: bytes, label: str = "APNG") -> Animation:
 
         # 其余 ancillary chunk（PLTE/tRNS/gAMA/...）已通过 CRC 校验，忽略
 
-    if not frames:
+    if default_idat_after_fctl:
         raise ValidationError(
-            "文件中没有任何图像数据（缺少 IDAT）",
-            file=label, offset=chunks[-1].offset, code="no_image",
+            "默认图像的 IDAT 块必须全部位于第一个 fcTL 之前；"
+            "在动画帧之后又出现了独立 IDAT，结构非法（帧序错误）",
+            file=label, offset=default_offsets[-1] if default_offsets else 8,
+            code="bad_structure",
         )
+
+    has_default_image = bool(frames) and bool(default_compressed)
+
+    if not frames:
+        # 没有任何 fcTL：普通静态 PNG，按铺满画布的单帧处理
+        if not default_compressed:
+            raise ValidationError(
+                "文件中没有任何图像数据（缺少 IDAT）",
+                file=label, offset=chunks[-1].offset, code="no_image",
+            )
+        only_frame = Frame(
+            index=0, seq=0, width=width, height=height, x=0, y=0,
+            delay_num=1, delay_den=100, dispose=DISPOSE_NONE,
+            blend=BLEND_SOURCE, fc_offset=default_offsets[0],
+        )
+        only_frame.compressed = bytearray(default_compressed)
+        only_frame.data_offsets = list(default_offsets)
+        frames = [only_frame]
+        default_compressed = bytearray()
+        default_offsets = []
+        has_default_image = False
+    elif not has_default_image:
+        # 有 fcTL 且无独立默认图：首帧图像数据必须走 IDAT
+        if fdat_seen and not frames[0].data_offsets:
+            raise ValidationError(
+                "第 0 帧缺少 IDAT 图像数据（首个动画帧必须使用 IDAT）",
+                file=label, offset=frames[0].fc_offset,
+                code="missing_frame_data",
+            )
 
     if num_frames_actl is not None and num_frames_actl != len(frames):
         actl_chunk = next(c for c in chunks if c.ctype == b"acTL")
@@ -673,10 +744,22 @@ def load_apng(data: bytes, label: str = "APNG") -> Animation:
             file=label, offset=actl_chunk.offset, code="frame_count_mismatch",
         )
 
+    default_rgba: Optional[bytes] = None
+    if has_default_image:
+        # 规范要求默认图与画布同尺寸
+        if len(default_compressed) and default_offsets:
+            default_rgba = _decompress_unfilter(
+                default_compressed, width, height, label,
+                default_offsets[0], "bad_zlib", "默认图像（独立封面）",
+            )
+
     states = composite_states(frames, width, height, label)
     return Animation(width=width, height=height, num_plays=num_plays,
                      num_frames_acTL=num_frames_actl, frames=frames,
-                     states=states, chunks=chunks)
+                     states=states, chunks=chunks,
+                     has_default_image=has_default_image,
+                     default_rgba=default_rgba,
+                     default_offsets=list(default_offsets))
 
 
 def load_static_png(data: bytes, label: str = "替换 PNG") -> Tuple[int, int, bytes]:
@@ -761,6 +844,71 @@ def encode_apng(canvas_w: int, canvas_h: int,
 
     out += make_chunk(b"IEND", b"")
     return bytes(out)
+
+
+def encode_apng_with_default(canvas_w: int, canvas_h: int,
+                             specs: Sequence[FrameSpec],
+                             default_rgba: Optional[bytes],
+                             num_plays: int = 0) -> bytes:
+    """编码 APNG，支持把默认图与首帧拆成两份独立图像。
+
+    default_rgba=None：默认图即首帧（等价于 encode_apng 的标准布局）。
+    default_rgba 给定：在第一个 fcTL 之前输出独立 IDAT 默认图（静态 PNG
+    解码器读到的就是它），动画帧全部走 fcTL + IDAT/fdAT。
+    """
+    if not specs:
+        raise ValueError("至少需要一帧")
+    out = bytearray(PNG_SIGNATURE)
+    out += make_chunk(b"IHDR", struct.pack(">IIBBBBB",
+                                            canvas_w, canvas_h, 8, 6, 0, 0, 0))
+    out += make_chunk(b"acTL", struct.pack(">II", len(specs),
+                                           num_plays & 0xFFFFFFFF))
+    if default_rgba is not None:
+        if len(default_rgba) != canvas_w * canvas_h * 4:
+            raise ValueError("独立默认图 RGBA 长度与画布不匹配")
+        raw = build_filtered_raw(default_rgba, canvas_w, canvas_h, 4)
+        out += make_chunk(b"IDAT", zlib.compress(raw, 9))
+
+    seq = 0
+    for i, sp in enumerate(specs):
+        if sp.rgba is not None and len(sp.rgba) != sp.width * sp.height * 4:
+            raise ValueError(f"第 {i} 帧 RGBA 长度与区域不匹配")
+        fctl = struct.pack(
+            ">IIIIIHHBB",
+            seq, sp.width, sp.height, sp.x, sp.y,
+            sp.delay_num & 0xFFFF, sp.delay_den & 0xFFFF,
+            sp.dispose & 0xFF, sp.blend & 0xFF,
+        )
+        out += make_chunk(b"fcTL", fctl)
+        seq += 1
+
+        raw = build_filtered_raw(sp.rgba, sp.width, sp.height, 4)
+        image_data = zlib.compress(raw, 9)
+        if i == 0 and default_rgba is None:
+            out += make_chunk(b"IDAT", image_data)
+        else:
+            out += make_chunk(b"fdAT", struct.pack(">I", seq) + image_data)
+            seq += 1
+
+    out += make_chunk(b"IEND", b"")
+    return bytes(out)
+
+
+def validate_source_none(anim: Animation, label: str) -> None:
+    """封面制作入口的输入门槛：所有动画帧必须 blend=SOURCE、dispose=NONE。"""
+    for fr in anim.frames:
+        if fr.blend != BLEND_SOURCE:
+            raise ValidationError(
+                f"第 {fr.index} 帧 blend_op={fr.blend}，封面制作仅接受 "
+                f"SOURCE(0) 混合（OVER 等混合方式请先在原工具链中扁平化）",
+                file=label, offset=fr.fc_offset, code="unsupported_blend",
+            )
+        if fr.dispose != DISPOSE_NONE:
+            raise ValidationError(
+                f"第 {fr.index} 帧 dispose_op={fr.dispose}，封面制作仅接受 "
+                f"NONE(0) 处置（BACKGROUND/PREVIOUS 处置不在支持范围内）",
+                file=label, offset=fr.fc_offset, code="unsupported_dispose",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -873,6 +1021,130 @@ def replace_frame(apng_bytes: bytes, png_bytes: bytes, frame_index: int,
 
 
 # ---------------------------------------------------------------------------
+# 封面制作编排
+# ---------------------------------------------------------------------------
+
+# 默认图布局：
+#   default_image = 独立封面（fcTL 之外的 IDAT），任选帧；
+#   first_frame   = 默认图即首帧（标准 APNG 布局），仅允许选第 0 帧。
+COVER_MODE_DEFAULT_IMAGE = "default_image"
+COVER_MODE_FIRST_FRAME = "first_frame"
+COVER_MODES = (COVER_MODE_DEFAULT_IMAGE, COVER_MODE_FIRST_FRAME)
+
+
+@dataclass
+class CoverResult:
+    output: bytes
+    output_bytes: int
+    width: int
+    height: int
+    frame_count: int
+    num_plays: int
+    cover_index: int
+    cover_mode: str
+    delays: List[Tuple[int, int]]
+    source_default_mode: str
+    animation_states: List[bytes]   # 成片动画各帧的全画布合成 RGBA
+    cover_rgba: bytes               # 静态解码应得到的整幅 RGBA
+    default_rgba: Optional[bytes]   # 独立封面模式下写入默认图槽位的像素
+    cover_thumb: str = ""
+    output_thumbs: List[str] = field(default_factory=list)
+    source_thumbs: List[str] = field(default_factory=list)
+
+
+def make_cover(apng_bytes: bytes, frame_index: int,
+               cover_mode: str = COVER_MODE_DEFAULT_IMAGE, *,
+               apng_label: str = "APNG",
+               make_previews: bool = True) -> CoverResult:
+    """校验源 APNG 并制作“静态展机 + 动画展机”两用成片。
+
+    成片保证：
+      * 静态 PNG 解码（忽略 acTL/fcTL/fdAT）得到所选帧合成后的整幅 RGBA；
+      * 动画播放的画面、帧序、每帧时长与 num_plays 与源片完全一致；
+      * 全部帧以全画布 SOURCE/NONE 重编码（PNG 无损，合成画面逐字节不变）。
+    """
+    if cover_mode not in COVER_MODES:
+        raise ValidationError(
+            f"未知默认图布局 {cover_mode!r}，应为 "
+            f"{'/'.join(COVER_MODES)}",
+            file=None, offset=None, code="bad_cover_mode",
+        )
+
+    anim = load_apng(apng_bytes, apng_label)
+    validate_source_none(anim, apng_label)
+
+    if not (0 <= frame_index < len(anim.frames)):
+        raise ValidationError(
+            f"帧号越界：共 {len(anim.frames)} 帧，0 基索引范围 "
+            f"0..{len(anim.frames) - 1}，收到 {frame_index}",
+            file=apng_label, offset=None, code="frame_number_out_of_range",
+        )
+
+    if cover_mode == COVER_MODE_FIRST_FRAME and frame_index != 0:
+        raise ValidationError(
+            f"“默认图即首帧”布局只能选择第 0 帧作为封面（默认图必须与首个"
+            f"动画帧是同一张图）；当前选择的是第 {frame_index} 帧。"
+            f"请改用“独立封面”布局，或把帧号改为 0。",
+            file=apng_label, offset=None, code="cover_mode_conflict",
+        )
+
+    cover_rgba = anim.states[frame_index]
+
+    # 全画布扁平化重编码：SOURCE/NONE 下逐帧合成状态就是各帧依次拷贝的结果，
+    # 重编码后动画画面、帧序与时长完全不变。
+    specs = [
+        FrameSpec(
+            rgba=state, width=anim.width, height=anim.height, x=0, y=0,
+            delay_num=anim.frames[j].delay_num,
+            delay_den=anim.frames[j].delay_den,
+            dispose=DISPOSE_NONE, blend=BLEND_SOURCE,
+        )
+        for j, state in enumerate(anim.states)
+    ]
+
+    if cover_mode == COVER_MODE_DEFAULT_IMAGE:
+        default_rgba: Optional[bytes] = cover_rgba
+        output = encode_apng_with_default(
+            anim.width, anim.height, specs,
+            default_rgba=cover_rgba, num_plays=anim.num_plays,
+        )
+    else:
+        default_rgba = None
+        output = encode_apng_with_default(
+            anim.width, anim.height, specs,
+            default_rgba=None, num_plays=anim.num_plays,
+        )
+
+    result = CoverResult(
+        output=output,
+        output_bytes=len(output),
+        width=anim.width,
+        height=anim.height,
+        frame_count=len(anim.frames),
+        num_plays=anim.num_plays,
+        cover_index=frame_index,
+        cover_mode=cover_mode,
+        delays=[(f.delay_num, f.delay_den) for f in anim.frames],
+        source_default_mode=anim.default_image_mode,
+        animation_states=list(anim.states),
+        cover_rgba=cover_rgba,
+        default_rgba=default_rgba,
+    )
+    if make_previews:
+        result.cover_thumb = thumbnail_data_uri(
+            cover_rgba, anim.width, anim.height)
+        result.output_thumbs = [
+            thumbnail_data_uri(s, anim.width, anim.height)
+            for s in anim.states
+        ]
+        result.source_thumbs = [
+            thumbnail_data_uri(s, anim.width, anim.height)
+            for s in anim.states
+        ]
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 自检 / CLI
 # ---------------------------------------------------------------------------
 
@@ -913,6 +1185,21 @@ def build_cli_parser() -> argparse.ArgumentParser:
                            help="帧号计数基址：zero=0 基（默认），one=从 1 开始")
     p_replace.add_argument("--out", required=True, help="输出 APNG 路径")
     p_replace.add_argument("--report", help="把结果元数据写入 JSON 报告")
+
+    p_cover = sub.add_parser(
+        "cover",
+        help="选帧制作静态/动画两用成片（独立封面或默认图即首帧）")
+    p_cover.add_argument("--apng", required=True, help="输入 APNG 路径")
+    p_cover.add_argument("--frame", required=True, type=int, help="帧号")
+    p_cover.add_argument("--base", choices=["zero", "one"], default="zero",
+                         help="帧号计数基址：zero=0 基（默认），one=从 1 开始")
+    p_cover.add_argument(
+        "--mode", choices=list(COVER_MODES),
+        default=COVER_MODE_DEFAULT_IMAGE,
+        help="默认图布局：default_image=独立封面（默认，任选帧）；"
+             "first_frame=默认图即首帧（仅帧 0）")
+    p_cover.add_argument("--out", required=True, help="输出 APNG 路径")
+    p_cover.add_argument("--report", help="把结果元数据写入 JSON 报告")
     return parser
 
 
@@ -940,6 +1227,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "frame_count": result.frame_count,
             "num_plays": result.num_plays,
             "replaced_index": result.replaced_index,
+            "delays": result.delays,
+        }
+        if args.report:
+            Path(args.report).write_text(
+                json.dumps(report, ensure_ascii=False, indent=2))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "cover":
+        apng_bytes = Path(args.apng).read_bytes()
+        label_a = Path(args.apng).name
+        anim = load_apng(apng_bytes, label_a)
+        index = resolve_frame_index(args.frame, len(anim.frames), args.base,
+                                    file_label=label_a)
+        result = make_cover(apng_bytes, index, args.mode, apng_label=label_a)
+        Path(args.out).write_bytes(result.output)
+        report = {
+            "output": str(args.out),
+            "output_bytes": result.output_bytes,
+            "width": result.width,
+            "height": result.height,
+            "frame_count": result.frame_count,
+            "num_plays": result.num_plays,
+            "cover_index": result.cover_index,
+            "cover_mode": result.cover_mode,
+            "source_default_mode": result.source_default_mode,
             "delays": result.delays,
         }
         if args.report:

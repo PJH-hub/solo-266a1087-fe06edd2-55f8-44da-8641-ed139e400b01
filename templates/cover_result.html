@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>封面制作完成 · 两用成片已生成</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <div class="brand-row">
+      <div class="brand-mark">✅</div>
+      <div>
+        <h1>封面制作完成，两用成片可下载</h1>
+        <p>同一份文件：静态展机按 PNG 解码得到所选帧整幅 RGBA；动画展机按原画面、帧序、时长与循环播放。</p>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="result-hero">
+    <div class="ok-icon">✓</div>
+    <div>
+      <h2>APNG 两用成片已生成</h2>
+      <p>
+        源 APNG：<span class="mono">{{ meta.source_apng }}</span><br>
+        封面帧：第 {{ meta.cover_index }} 帧（0 基；输入帧号 {{ meta.frame_input }}，
+        计数方式 {{ '从 1 开始' if meta.frame_base == 'one' else '0 基' }}）<br>
+        默认图布局：
+        {% if meta.cover_mode == 'default_image' %}
+          <b>独立封面</b>（默认图与首帧分离；源片布局：
+          {{ '独立封面' if meta.source_default_mode == 'default_image' else '默认图即首帧' }}）
+        {% else %}
+          <b>默认图即首帧</b>（标准 APNG 布局）
+        {% endif %}
+      </p>
+    </div>
+    <div class="byte-box">
+      <div class="b-label">成片字节数（output size）</div>
+      <div class="b-num">{{ meta.output_bytes }}</div>
+      <div class="b-human">{{ meta.output_bytes | human_bytes }} · image/apng</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>📋 成片元信息（与原动画核对）</h2>
+    <div class="meta-grid">
+      <div class="meta-cell">
+        <div class="m-label">画布尺寸</div>
+        <div class="m-value">{{ meta.width }} × {{ meta.height }}</div>
+      </div>
+      <div class="meta-cell">
+        <div class="m-label">动画帧数</div>
+        <div class="m-value">{{ meta.frame_count }} <span style="font-size:13px;color:var(--ink-soft)">（照旧）</span></div>
+      </div>
+      <div class="meta-cell">
+        <div class="m-label">循环次数 num_plays</div>
+        <div class="m-value">{{ '无限循环 (0)' if meta.num_plays == 0 else meta.num_plays }}</div>
+      </div>
+      <div class="meta-cell">
+        <div class="m-label">制作耗时（服务端）</div>
+        <div class="m-value">{{ meta.elapsed_ms }} <span style="font-size:13px;color:var(--ink-soft)">ms</span></div>
+      </div>
+      <div class="meta-cell">
+        <div class="m-label">输出文件名</div>
+        <div class="m-value mono" style="font-size:13px;word-break:break-all">{{ meta.output_name }}</div>
+      </div>
+    </div>
+
+    <table class="delay">
+      <thead>
+        <tr>
+          <th>帧序（0 基）</th>
+          <th>时长 delay_num / delay_den</th>
+          <th>秒数</th>
+          <th>处置 / 混合（成片）</th>
+          <th>角色</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for d in meta.delays %}
+        <tr class="{{ 'target-row' if loop.index0 == meta.cover_index else '' }}">
+          <td><b>帧 {{ loop.index0 }}</b></td>
+          <td class="mono">{{ d.delay_num }} / {{ d.delay_den }}</td>
+          <td>{{ '%.3f'|format(d.delay_num / (d.delay_den if d.delay_den != 0 else 100)) }} s</td>
+          <td>dispose=NONE(0) / blend=SOURCE(0)</td>
+          <td>
+            {% if loop.index0 == meta.cover_index %}
+              <span class="tag target">封面取自该帧合成画面</span>
+            {% else %}
+              <span class="tag keep">动画画面保持原样</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+
+    <div class="actions-row">
+      <a class="btn teal" href="{{ download_url }}" download="{{ meta.output_name }}">⬇️ 下载两用成片 APNG（{{ meta.output_bytes }} 字节）</a>
+      <a class="btn ghost" href="{{ back_url }}">🔄 制作另一个封面</a>
+      <a class="btn ghost" href="{{ url_for('job_meta', job_id=meta.job_id) }}">查看任务 JSON</a>
+    </div>
+  </section>
+
+  <section class="preview-section">
+    <h3>🖼️ 静态封面（静态 PNG 解码成片得到的整幅 RGBA）</h3>
+    <div class="repl-row">
+      <div class="frame-card target">
+        <div class="img-wrap"><img src="{{ result.cover_thumb }}" alt="封面帧预览"></div>
+        <div class="cap"><b>第 {{ meta.cover_index }} 帧合成画面</b><span>{{ meta.width }}×{{ meta.height }} RGBA</span></div>
+      </div>
+      <div class="note-box" style="flex:1;min-width:260px">
+        {% if meta.cover_mode == 'default_image' %}
+          该画面写入成片中独立于动画帧的默认图（第一个 fcTL 之前的 IDAT）。
+          只读静态 PNG 的展机忽略 acTL/fcTL/fdAT，解码结果与该图逐字节一致；
+          动画展机则正常播放全部 {{ meta.frame_count }} 帧。
+        {% else %}
+          该画面同时是成片的默认图与第 0 个动画帧；静态解码与动画首帧画面完全相同。
+        {% endif %}
+      </div>
+    </div>
+  </section>
+
+  <section class="preview-section">
+    <h3>🎬 成片动画各帧回读预览（全画布合成结果，与源片逐字节相同）</h3>
+    <div class="preview-grid">
+      {% for uri in result.output_thumbs %}
+      <div class="frame-card {{ 'target' if loop.index0 == meta.cover_index else '' }}">
+        <div class="img-wrap"><img src="{{ uri }}" alt="成片帧 {{ loop.index0 }}"></div>
+        <div class="cap">
+          <span><b>帧 {{ loop.index0 }}</b> · {{ '%.3f'|format(meta.delays[loop.index0].delay_num / (meta.delays[loop.index0].delay_den if meta.delays[loop.index0].delay_den != 0 else 100)) }}s</span>
+          {% if loop.index0 == meta.cover_index %}<span class="tag target">封面帧</span>{% else %}<span class="tag keep">原样</span>{% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    <div class="note-box">
+      动画部分以全画布 SOURCE/NONE 帧无损重编码：每帧显示的整幅 RGBA 与源片对应帧的
+      合成结果完全一致，帧序、每帧时长与 acTL num_plays 均未改变。
+    </div>
+  </section>
+
+  <footer class="site-foot">
+    任务 ID：<span class="mono">{{ meta.job_id }}</span> ｜ 制作耗时 {{ meta.elapsed_ms }} ms ｜ 下载链接在服务端任务目录保留，可重复下载。
+  </footer>
+</main>
+</body>
+</html>

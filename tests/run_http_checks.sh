@@ -114,6 +114,124 @@ check_error frange --allow-null-offset \
 code=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE_URL/samples/tail_crc_error.apng")
 [ "$code" = "200" ] && ok "样例文件路由 200" || bad "样例路由 HTTP $code"
 
+# ===========================================================================
+# 8. 封面制作：独立封面布局（任选帧）
+# ===========================================================================
+code=$(curl -sS -X POST "$BASE_URL/api/cover" \
+  -F "apng=@$ROOT/samples/cover_independent_cover.apng" \
+  -F "frame=1" -F "base=zero" -F "cover_mode=default_image" \
+  -o "$TMP/cover.json" -w '%{http_code}')
+[ "$code" = "200" ] && [ "$(json_get cover.json "['ok']")" = "True" ] \
+  && ok "API 封面制作（独立封面）HTTP 200" \
+  || { bad "API 封面制作失败 HTTP $code"; cat "$TMP/cover.json"; }
+
+CJOB=$(json_get cover.json "['job_id']")
+CBYTES=$(json_get cover.json "['output_bytes']")
+CELAPSED=$(json_get cover.json "['elapsed_ms']")
+CDL=$(json_get cover.json "['download_url']")
+echo "     job=$CJOB output_bytes=$CBYTES elapsed_ms=$CELAPSED"
+[ -n "$CELAPSED" ] && ok "API 返回制作耗时 elapsed_ms=$CELAPSED" || bad "缺少 elapsed_ms"
+
+code=$(curl -sS -o "$TMP/cover.apng" -w '%{http_code}' "$BASE_URL$CDL")
+[ "$code" = "200" ] && ok "下载封面成片 HTTP 200" || bad "封面下载失败 HTTP $code"
+CGOT=$(stat -c %s "$TMP/cover.apng" 2>/dev/null || stat -f %z "$TMP/cover.apng")
+[ "$CGOT" = "$CBYTES" ] && ok "封面下载字节数 $CGOT == 报告 $CBYTES" || bad "封面字节数不符 got=$CGOT want=$CBYTES"
+
+if python3 "$ROOT/tests/verify_cover.py" \
+      --source "$ROOT/samples/cover_independent_cover.apng" \
+      --output "$TMP/cover.apng" --frame 1 --mode default_image \
+      --expect-bytes "$CBYTES" >"$TMP/verify_cover.log" 2>&1; then
+  ok "封面回读校验通过（静态默认图 + 动画逐帧 + Pillow 交叉核对）"
+else
+  bad "封面回读校验失败，见 $TMP/verify_cover.log"; cat "$TMP/verify_cover.log"
+fi
+
+# 9. 封面表单（HTML 结果页必须显示字节数与耗时）
+code=$(curl -sS -X POST "$BASE_URL/cover/process" \
+  -F "apng=@$ROOT/samples/cover_independent_cover.apng" \
+  -F "frame=2" -F "base=one" -F "cover_mode=default_image" \
+  -o "$TMP/cover_result.html" -w '%{http_code}')
+[ "$code" = "200" ] && ok "封面表单提交 HTTP 200" || bad "封面表单 HTTP $code"
+grep -q "<div class=\"b-num\">$CBYTES</div>" "$TMP/cover_result.html" \
+  && ok "封面结果页显示成片字节数 $CBYTES" || bad "封面结果页未显示字节数"
+grep -q "ms</span>" "$TMP/cover_result.html" && ok "封面结果页显示制作耗时" || bad "封面结果页缺少耗时"
+grep -q "封面帧：第 1 帧" "$TMP/cover_result.html" && ok "1 基帧号 2 正确映射到封面帧 1" || bad "封面帧号映射错误"
+grep -q "/download/" "$TMP/cover_result.html" && ok "封面结果页含下载链接" || bad "封面结果页缺少下载链接"
+
+# 10. 封面入口页与一次性直取接口
+code=$(curl -sS -o "$TMP/cover_index.html" -w '%{http_code}' "$BASE_URL/cover")
+[ "$code" = "200" ] && grep -q '封面制作' "$TMP/cover_index.html" \
+  && ok "封面入口页 200" || bad "封面入口页异常 HTTP $code"
+code=$(curl -sS -X POST "$BASE_URL/cover/fetch" \
+  -F "apng=@$ROOT/samples/cover_independent_cover.apng" \
+  -F "frame=0" -F "cover_mode=default_image" \
+  -o "$TMP/cover_direct.apng" -w '%{http_code}')
+[ "$code" = "200" ] && ok "封面直取接口 HTTP 200" || bad "封面直取失败 HTTP $code"
+curl -sS -X POST "$BASE_URL/cover/fetch" \
+  -F "apng=@$ROOT/samples/cover_independent_cover.apng" \
+  -F "frame=0" -F "cover_mode=default_image" \
+  -o "$TMP/cover_direct2.apng"
+cmp -s "$TMP/cover_direct.apng" "$TMP/cover_direct2.apng" \
+  && ok "封面直取产物重复请求字节确定一致" || bad "封面直取产物不确定"
+
+# 11. 默认图即首帧布局（仅帧 0 合法）
+code=$(curl -sS -X POST "$BASE_URL/api/cover" \
+  -F "apng=@$ROOT/samples/cover_default_first_frame.apng" \
+  -F "frame=0" -F "cover_mode=first_frame" \
+  -o "$TMP/cover_ff.json" -w '%{http_code}')
+[ "$code" = "200" ] && ok "默认图即首帧布局 HTTP 200" \
+  || { bad "默认图即首帧布局失败 HTTP $code"; cat "$TMP/cover_ff.json"; }
+FFJOB=$(json_get cover_ff.json "['job_id']")
+FFBYTES=$(json_get cover_ff.json "['output_bytes']")
+curl -sS -o "$TMP/cover_ff.apng" "$BASE_URL/download/$FFJOB"
+python3 "$ROOT/tests/verify_cover.py" \
+  --source "$ROOT/samples/cover_default_first_frame.apng" \
+  --output "$TMP/cover_ff.apng" --frame 0 --mode first_frame \
+  --expect-bytes "$FFBYTES" >"$TMP/verify_ff.log" 2>&1 \
+  && ok "默认图即首帧回读校验通过" || { bad "首帧布局回读失败"; cat "$TMP/verify_ff.log"; }
+
+# 12. 封面坏文件/坏参数矩阵：422 且带文件与字节偏移
+check_cover_error () {
+  local case_name="$1"; shift
+  local allow_null="no"
+  if [ "${1:-}" = "--allow-null-offset" ]; then allow_null="yes"; shift; fi
+  local body="$TMP/cerr_$case_name.json"
+  local code
+  code=$(curl -sS -X POST "$BASE_URL/api/cover" "$@" -o "$body" -w '%{http_code}')
+  if [ "$code" != "422" ]; then bad "封面-$case_name 期望 422，实际 $code"; return; fi
+  python3 - "$body" "$case_name" "$allow_null" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+e = d.get('error') or {}
+null_ok = sys.argv[3] == "yes"
+offset_ok = isinstance(e.get('offset'), int) or (null_ok and e.get('offset') is None)
+ok = (not d.get('ok')) and e.get('file') and offset_ok and e.get('message')
+if ok:
+    print(f"  ✅ 封面-{sys.argv[2]}: {e['code']} 文件={e['file']} 偏移={e['offset']}")
+    sys.exit(0)
+print(f"  ❌ 封面-{sys.argv[2]}: 错误结构缺少 file/offset -> {d}")
+sys.exit(1)
+EOF
+  [ $? -eq 0 ] && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+}
+
+check_cover_error seq      -F "apng=@$ROOT/samples/cover_bad_sequence.apng" \
+                         -F "frame=0" -F "cover_mode=default_image"
+check_cover_error crc      -F "apng=@$ROOT/samples/tail_crc_error.apng" \
+                         -F "frame=0" -F "cover_mode=default_image"
+check_cover_error trunc    -F "apng=@$ROOT/samples/tail_truncated.apng" \
+                         -F "frame=0" -F "cover_mode=default_image"
+check_cover_error palette  -F "apng=@$ROOT/samples/palette_160x120.png" \
+                         -F "frame=0" -F "cover_mode=default_image"
+# 默认图即首帧却选非 0 帧：表单语义错误，无文件字节偏移
+check_cover_error mode --allow-null-offset \
+                         -F "apng=@$ROOT/samples/cover_default_first_frame.apng" \
+                         -F "frame=1" -F "cover_mode=first_frame"
+# 帧号越界同样允许 offset=null
+check_cover_error frange --allow-null-offset \
+                         -F "apng=@$ROOT/samples/cover_independent_cover.apng" \
+                         -F "frame=9" -F "cover_mode=default_image"
+
 echo
 echo "========================================"
 echo "HTTP 自检结果：PASS=$PASS FAIL=$FAIL"
